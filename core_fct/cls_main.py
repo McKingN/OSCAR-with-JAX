@@ -226,7 +226,7 @@ class Model():
     ## -------
 
     ## running model
-    def __call__(self, Ini, Par, For, dtype=np.float32, var_keep=[], keep_prog=True, get_final=False, time_axis='year', scheme='imex', nt=2, nt_max=24, adapt_nt=True, no_warnings=True):
+    def __call__(self, Ini, Par, For, dtype=np.float32, var_keep=[], keep_prog=True, get_final=False, time_axis='year', scheme='imex', nt=2, nt_max=24, adapt_nt=True, no_warnings=True, save_states_at=None):
         '''
         Input:
         ------
@@ -238,6 +238,8 @@ class Model():
         ------
         Var_out (xr.Dataset)    model outputs
         Var_fin (xr.Dataset)    final end-year values of state variables (if get_final is True)
+        states (dict)           checkpoint datasets keyed by time coordinate, returned when save_states_at
+                                is given. They follow Var_out and Var_fin if Var_fin is requested.
 
         Options:
         --------
@@ -263,6 +265,11 @@ class Model():
                                 default = True
         no_warnings (bool)      whether warnings should be hidden during core calculations;
                                 default = True
+        save_states_at (list)   time coordinates at which to save prognostic and node variables
+                                after the last substep. At the first coordinate, save the initial state.
+                                To resume, start the forcing slice at the checkpoint coordinate
+                                so that integration begins at the following coordinate.
+                                Defaults to None.
         '''
         ## load data in memory
         if Ini is not None: Ini = Ini.load()
@@ -283,6 +290,7 @@ class Model():
 
         ## get time axis and substeps
         time = For.coords[time_axis]
+        time_values = time.values
         steps = (0*time + nt).astype(int)
 
         ## get levels in causality tree (excl. non-kept metrics)
@@ -293,8 +301,9 @@ class Model():
         ## lists of variables to calculate (ordered)
         list_var_prog = list(self.var_prog)
         list_var_node = list(self.var_node)
+        list_var_state = list_var_prog + list_var_node
         list_var_diag = [var for lvl in np.sort(list(levels.keys()))[1:] for var in levels[lvl]]
-        list_var_keep = (list_var_prog + list_var_node) * keep_prog + var_keep
+        list_var_keep = list_var_state * keep_prog + var_keep
 
         ## get linear speeds for solving
         vLin = self._get_vLin(Par)
@@ -324,6 +333,11 @@ class Model():
             ## initialization of kept variables
             Var_out = Var_old.drop([var for var in Var_old if var not in list_var_keep])
             Var_out = [Var_out.assign_coords(**{time_axis: time[0]}).expand_dims(time_axis, 0)]
+
+            checkpoint_times = set(save_states_at) if save_states_at is not None else set()
+            states = {}
+            if time_values[0] in checkpoint_times:
+                states[time[0].item()] = Var_old[list_var_state].copy(deep=True)
 
             ## LOOP ON TIME-STEP
             for t in range(1, len(time)):
@@ -361,11 +375,6 @@ class Model():
                     ## iterate variables
                     Var_old = Var_new.copy(deep=True)
 
-                    ## get final state variables
-                    if get_final:
-                        if t+1 == len(time) and tt+1 == int(steps[t]):
-                            Var_fin = Var_new.drop([var for var in Var_new if var not in list_var_prog + list_var_node])
-
                     ## drop unwanted variables and add to new output
                     Var_new = Var_new.drop([var for var in Var_new if var not in list_var_keep])
                     Var_out[-1] += float(1/steps[t]) * Var_new # this gives mid-year values
@@ -374,10 +383,15 @@ class Model():
                 ## assign time coordinate
                 Var_out[-1] = Var_out[-1].assign_coords(**{time_axis: time[t]}).expand_dims(time_axis, 0)
 
+                ## the checkpoint is the state after the last substep
+                if time_values[t] in checkpoint_times:
+                    states[time[t].item()] = Var_old[list_var_state].copy(deep=True)
+
             ## FINALIZATION
             ## concatenate/assign time axis of final output
             Var_out = xr.concat(Var_out, dim=time_axis)
-            if get_final: Var_fin = Var_fin.assign_coords(**{time_axis: time[-1]})
+            if get_final:
+                Var_fin = Var_old[list_var_state].assign_coords(**{time_axis: time[-1]})
 
             ## add model info
             Var_out.attrs['model'] = self.name
@@ -392,8 +406,11 @@ class Model():
         print('total running time: {:.1f} minutes'.format((perf_counter() - t0) / 60))
 
         ## return
-        if get_final: return Var_out, Var_fin
-        else: return Var_out
+        if save_states_at is not None:
+            return (Var_out, Var_fin, states) if get_final else (Var_out, states)
+        if get_final:
+            return Var_out, Var_fin
+        return Var_out
 
 
 ##################################################
