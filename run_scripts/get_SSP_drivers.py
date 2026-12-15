@@ -83,13 +83,15 @@ For_scen = For_scen.interp(year=np.arange(2015, 2300+1)).sum('sector')
 dico_dates_end_plateau = {'SSP1-1.9':2140, 'SSP1-2.6':2140, 'SSP2-4.5':2100, 'SSP3-7.0':2100, 'SSP3-7.0-LowNTCF':2100, 'SSP4-3.4':2140, 'SSP4-6.0':2100, 'SSP5-3.4-OS':2140, 'SSP5-8.5':2100}
 dico_dates_end_ramp = { 'SSP1-1.9':2190, 'SSP1-2.6':2190, 'SSP2-4.5':2250, 'SSP3-7.0':2250, 'SSP3-7.0-LowNTCF':2250, 'SSP4-3.4':2190, 'SSP4-6.0':2250, 'SSP5-3.4-OS':2170, 'SSP5-8.5':2250 }
 for scen in For_scen.scen.values:
-    For_scen['Eff'].loc[dict(scen=scen,year=range(2100,dico_dates_end_plateau[scen]+1))] = For_scen['Eff'].sel(scen=scen,year=2100) # constant over 2100-2140
-    For_scen['Eff'].loc[dict(scen=scen,year=np.arange(dico_dates_end_plateau[scen],dico_dates_end_ramp[scen]+1))] = np.linspace( For_scen['Eff'].sel(scen=scen,year=2100) , 0.*For_scen['Eff'].sel(scen=scen,year=2100) , dico_dates_end_ramp[scen]-dico_dates_end_plateau[scen]+1)  # linear ramp over 2140-2190
-    For_scen['Eff'].loc[dict(scen=scen,year=np.arange(dico_dates_end_ramp[scen]+1,2300+1))] = 0. # 0 afterwards
+    For_scen['Eff'].loc[dict(scen=scen,year=range(2100,dico_dates_end_plateau[scen]+1))] = For_scen['Eff'].sel(scen=scen,year=2100)
+    eff_2100 = For_scen['Eff'].sel(scen=scen, year=2100).values
+    For_scen['Eff'].loc[dict(scen=scen,year=np.arange(dico_dates_end_plateau[scen],dico_dates_end_ramp[scen]+1))] = np.linspace(eff_2100, 0.*eff_2100, dico_dates_end_ramp[scen]-dico_dates_end_plateau[scen]+1)
+    For_scen['Eff'].loc[dict(scen=scen,year=np.arange(dico_dates_end_ramp[scen]+1,2300+1))] = 0.
 
 ## specific treatment for Eluc. Does not follow O'Neill et al, 2016, but updates of extensions from the poster of Meinshausen 2019 (ScenarioForum).
-For_scen['Eluc'].loc[dict(year=np.arange(2100,2150+1))] = np.linspace( For_scen['Eluc'].sel(year=2100) , 0.*For_scen['Eluc'].sel(year=2100) , 2150-2100+1)  # linear ramp over 2100-2150
-For_scen['Eluc'].loc[dict(year=np.arange(2150+1,2300+1))] = 0. # 0 afterwards
+eluc_2100 = For_scen['Eluc'].sel(year=2100).values
+For_scen['Eluc'].loc[dict(year=np.arange(2100,2150+1))] = np.linspace(eluc_2100, 0.*eluc_2100, 2150-2100+1)
+For_scen['Eluc'].loc[dict(year=np.arange(2150+1,2300+1))] = 0.
 
 ## load LULCC
 TMP = load_landuse_scen(mod_region, ['LUH2'], LCC='gross').rename({'scen_LULCC':'scen'})
@@ -99,6 +101,9 @@ TMP = xr.concat([TMP, TMP.sel(year=2099).assign_coords(year=2300)], dim='year')
 TMP = TMP.interp(year=np.arange(850, 2300+1))
 TMP['d_Acover'] = TMP['d_Acover'].where(TMP.year <= 2099, 0)
 For_scen = xr.merge([For_scen, TMP])
+
+## allocate the full year axis before adding drivers that extend beyond 2300
+For_scen = For_scen.reindex(year=np.arange(2015, 2600+1))
 
 ## load RF drivers
 TMP = load_RFdrivers_scen().sel(scen_RF_contr='CMIP5', scen_RF_solar='CMIP6', scen_RF_volc='CMIP6', drop=True)
@@ -111,11 +116,16 @@ TMP = load_data('concentrations_ScenarioMIP').drop('Xhalo_eq')
 for VAR in ['CO2', 'CH4', 'N2O', 'Xhalo']:
     For_scen['D_'+VAR] = TMP[VAR] - Par0[VAR+'_0']
 
+## hold each series at its last available value, leaving earlier gaps intact
+for var, driver in For_scen.data_vars.items():
+    last_year = driver.year.where(driver.notnull()).max('year')
+    last_value = driver.where(driver.year == last_year).max('year')
+    For_scen[var] = driver.where(driver.year <= last_year, last_value)
+
 ## missing drivers
 For_scen['E_Xhalo'] = 0*For_scen['D_Xhalo']
 
 ## format and save
-For_scen = For_scen.sel(year=slice(2015, 2300))
 For_scen = xr.concat([For_hist.sel(year=2014).drop('Aland_0'), For_scen], dim='year')
 if __name__ == '__main__':
     For_scen.to_netcdf(folder_out + 'For_scen_SSP.nc', encoding={var:{'zlib':True, 'dtype':np.float32} for var in For_scen})
